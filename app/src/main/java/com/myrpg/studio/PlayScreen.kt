@@ -1,6 +1,5 @@
 package com.myrpg.studio
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -15,12 +14,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.random.Random
 
 class PlayRunState(initialBp: Int, initialBestLv: Int, initialOwned: Set<String>) {
     var selectedZoneId by mutableStateOf("")
+    var heroX by mutableIntStateOf(1)
+    var heroY by mutableIntStateOf(3)
+    var lootedZoneIds by mutableStateOf(setOf<String>())
+    var mapSpawns by mutableStateOf<List<MapSpawn>>(emptyList())
     var bp by mutableIntStateOf(initialBp)
     var lv by mutableIntStateOf(1)
     var exp by mutableLongStateOf(0L)
@@ -37,12 +41,12 @@ class PlayRunState(initialBp: Int, initialBestLv: Int, initialOwned: Set<String>
     var equippedArmorId by mutableStateOf<String?>(null)
     var equippedAccId by mutableStateOf<String?>(null)
     var currentHp by mutableLongStateOf(100L)
-    var enemyName by mutableStateOf("대기 중")
+    var enemyName by mutableStateOf("맵을 걸어 몬스터와 만나세요")
     var enemyCurHp by mutableLongStateOf(1L)
     var enemyMaxHp by mutableLongStateOf(1L)
     var battleSpeed by mutableIntStateOf(1)
     var isFighting by mutableStateOf(false)
-    var battleLogs by mutableStateOf(listOf("구역을 선택하고 전투를 시작하세요!"))
+    var battleLogs by mutableStateOf(listOf("타일을 누르거나 방향키로 이동하세요!"))
     var statStep by mutableIntStateOf(1)
 }
 
@@ -50,8 +54,18 @@ class PlayRunState(initialBp: Int, initialBestLv: Int, initialOwned: Set<String>
 fun PlayScreen(modPack: ModPack, state: PlayRunState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val currentZone = modPack.zones.find { it.id == state.selectedZoneId } ?: modPack.zones.firstOrNull()
+
+    val currentZoneIndex = modPack.zones.indexOfFirst { it.id == state.selectedZoneId }.let { if (it >= 0) it else 0 }
+    val currentZone = modPack.zones.getOrNull(currentZoneIndex)
     val zoneMonsters = modPack.monsters.filter { it.zoneId == currentZone?.id }
+
+    LaunchedEffect(currentZone?.id, modPack.monsters) {
+        if (currentZone != null) {
+            if (state.selectedZoneId != currentZone.id) state.selectedZoneId = currentZone.id
+            state.mapSpawns = buildZoneSpawns(zoneMonsters)
+        }
+    }
+
     val equippedItems = listOfNotNull(
         modPack.items.find { it.id == state.equippedWeaponId },
         modPack.items.find { it.id == state.equippedArmorId },
@@ -70,14 +84,20 @@ fun PlayScreen(modPack: ModPack, state: PlayRunState) {
     fun expNeeded(level: Int): Long = (30.0 * level.toDouble().pow(1.45)).toLong().coerceAtLeast(30L)
 
     fun resetRun() {
+        val firstZone = modPack.zones.firstOrNull()
+        state.selectedZoneId = firstZone?.id ?: ""
+        state.heroX = 1; state.heroY = 3
+        state.lootedZoneIds = emptySet()
+        state.mapSpawns = buildZoneSpawns(modPack.monsters.filter { it.zoneId == firstZone?.id })
         state.bp = modPack.startBp; state.lv = 1; state.exp = 0L; state.gold = 0L; state.statPoints = 5
         state.ptHp = 0; state.ptAtk = 0; state.ptDef = 0; state.ptAgi = 0; state.ptLuk = 0
         state.currentHp = 100L + equippedItems.sumOf { it.flatHp }
-        state.enemyName = "대기 중"; state.enemyCurHp = 1L; state.enemyMaxHp = 1L
+        state.enemyName = "맵을 걸어 몬스터와 만나세요"; state.enemyCurHp = 1L; state.enemyMaxHp = 1L
         state.battleLogs = listOf("🔄 새로운 여정을 시작했습니다! (보유 장비 유지)")
     }
 
-    fun startBattle(monster: MonsterData) {
+    fun startBattle(spawn: MapSpawn) {
+        val monster = spawn.monster
         if (state.isFighting || state.bp <= 0 || state.currentHp <= 0) return
         state.isFighting = true; state.bp -= 1
         state.enemyName = monster.name; state.enemyMaxHp = max(1L, monster.hp); state.enemyCurHp = state.enemyMaxHp
@@ -85,7 +105,7 @@ fun PlayScreen(modPack: ModPack, state: PlayRunState) {
         scope.launch {
             val logs = mutableListOf("⚔️ ${monster.name} 조우!")
             state.battleLogs = logs.toList()
-            val tickMs = when (state.battleSpeed) { 2 -> 180L; 4 -> 70L; else -> 380L }
+            val tickMs = when (state.battleSpeed) { 2 -> 160L; 4 -> 60L; else -> 340L }
             var pTurn = totalAgi >= monster.agi
             var turns = 0
             while (state.currentHp > 0 && state.enemyCurHp > 0 && turns < 60) {
@@ -102,15 +122,14 @@ fun PlayScreen(modPack: ModPack, state: PlayRunState) {
                     logs.add(0, "▶ 나의 ${hits}연타: -${formatNum(dmgSum)}${if (crit) " 💥CRIT!" else ""}")
                 } else {
                     val evade = ((totalAgi - monster.agi) * 0.3 + totalLuk * 0.1).coerceIn(2.0, 45.0)
-                    if (Random.nextDouble(100.0) < evade) {
-                        logs.add(0, "💨 적의 공격을 회피했다!")
-                    } else {
+                    if (Random.nextDouble(100.0) < evade) logs.add(0, "💨 회피 성공!")
+                    else {
                         val eDmg = max(1L, monster.atk - totalDef / 2L)
                         state.currentHp = max(0L, state.currentHp - eDmg)
                         logs.add(0, "◀ ${monster.name}: -${formatNum(eDmg)} HP")
                     }
                 }
-                state.battleLogs = logs.take(6); pTurn = !pTurn
+                state.battleLogs = logs.take(5); pTurn = !pTurn
             }
             if (state.enemyCurHp <= 0) {
                 val gExp = (monster.exp * expMult).toLong(); val gGold = (monster.gold * goldMult).toLong()
@@ -128,66 +147,142 @@ fun PlayScreen(modPack: ModPack, state: PlayRunState) {
                     logs.add(0, "🎁 획득: [${dropItem.name}]!")
                 }
                 ModStorage.saveProgress(context, state.bestLv, state.ownedItemIds)
-            } else if (state.currentHp <= 0) logs.add(0, "💀 쓰러졌습니다! [재시작]을 눌러주세요.")
-            else logs.add(0, "⏱️ 장기전 무승부!")
+
+                // 처치한 몬스터 처리 (보스는 제거, 일반 몹은 빈 타일에 리스폰)
+                val others = state.mapSpawns.filterNot { it === spawn }
+                if (monster.isBoss) {
+                    state.mapSpawns = others
+                } else {
+                    val hasPrev = currentZoneIndex > 0
+                    val hasNext = currentZoneIndex < modPack.zones.size - 1
+                    val openCells = (1 until MAP_COLS - 1).flatMap { x ->
+                        (1 until MAP_ROWS - 1).map { y -> x to y }
+                    }.filter { (x, y) ->
+                        !isWallTile(x, y, hasPrev, hasNext) &&
+                            !(x == state.heroX && y == state.heroY) &&
+                            !(x == 4 && y == 1) &&
+                            others.none { it.x == x && it.y == y }
+                    }
+                    val nextSpot = openCells.randomOrNull()
+                    state.mapSpawns = if (nextSpot != null) others + MapSpawn(nextSpot.first, nextSpot.second, monster) else others
+                }
+            } else if (state.currentHp <= 0) {
+                logs.add(0, "💀 쓰러졌습니다! [재시작]을 눌러주세요.")
+            } else {
+                logs.add(0, "⏱️ 장기전 무승부!")
+            }
             if (state.bp == 0 && state.currentHp > 0) logs.add(0, "⚡ BP 소진! 최종 Lv.${state.lv}")
-            state.battleLogs = logs.take(8); state.isFighting = false
+            state.battleLogs = logs.take(6); state.isFighting = false
+        }
+    }
+
+    fun moveHero(dx: Int, dy: Int) {
+        if (state.isFighting) return
+        val zone = currentZone ?: return
+        val nx = state.heroX + dx
+        val ny = state.heroY + dy
+        if (nx !in 0 until MAP_COLS || ny !in 0 until MAP_ROWS) return
+
+        val hasPrev = currentZoneIndex > 0
+        val hasNext = currentZoneIndex < modPack.zones.size - 1
+
+        if (nx == 0 && ny == 3 && hasPrev) {
+            val prevZone = modPack.zones[currentZoneIndex - 1]
+            state.selectedZoneId = prevZone.id
+            state.heroX = MAP_COLS - 2; state.heroY = 3
+            state.battleLogs = listOf("🌀 [${prevZone.name}] 구역으로 이동했습니다!")
+            return
+        }
+        if (nx == MAP_COLS - 1 && ny == 3 && hasNext) {
+            val nextZone = modPack.zones[currentZoneIndex + 1]
+            state.selectedZoneId = nextZone.id
+            state.heroX = 1; state.heroY = 3
+            state.battleLogs = listOf("🌀 [${nextZone.name}] 구역으로 이동했습니다!")
+            return
+        }
+        if (isWallTile(nx, ny, hasPrev, hasNext)) return
+
+        val spawn = state.mapSpawns.find { it.x == nx && it.y == ny }
+        if (spawn != null) {
+            if (state.bp <= 0 || state.currentHp <= 0) {
+                state.battleLogs = listOf("⚡ BP가 없거나 쓰러진 상태입니다! [재시작]을 눌러주세요.")
+                return
+            }
+            state.heroX = nx; state.heroY = ny
+            startBattle(spawn)
+            return
+        }
+
+        state.heroX = nx; state.heroY = ny
+        if (nx == 4 && ny == 1 && zone.id !in state.lootedZoneIds) {
+            state.lootedZoneIds = state.lootedZoneIds + zone.id
+            val bonusGold = (50L * (currentZoneIndex + 1) * goldMult).toLong()
+            state.bp += 3; state.gold += bonusGold
+            state.battleLogs = listOf("🎁 보너스 상자 발견! BP +3, Gold +${formatNum(bonusGold)}!")
+        }
+    }
+
+    fun handleTapTile(tx: Int, ty: Int) {
+        val dx = tx - state.heroX
+        val dy = ty - state.heroY
+        if (dx == 0 && dy == 0) return
+        val hasPrev = currentZoneIndex > 0
+        val hasNext = currentZoneIndex < modPack.zones.size - 1
+        val sx = dx.coerceIn(-1, 1)
+        val sy = dy.coerceIn(-1, 1)
+        if (abs(dx) >= abs(dy)) {
+            if (!isWallTile(state.heroX + sx, state.heroY, hasPrev, hasNext)) moveHero(sx, 0)
+            else if (sy != 0) moveHero(0, sy)
+        } else {
+            if (!isWallTile(state.heroX, state.heroY + sy, hasPrev, hasNext)) moveHero(0, sy)
+            else if (sx != 0) moveHero(sx, 0)
         }
     }
 
     Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Lv.${state.lv} (최고 ${state.bestLv})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = MaterialTheme.colorScheme.primary)
+                    Text("Lv.${state.lv} (최고 ${state.bestLv})", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = MaterialTheme.colorScheme.primary)
                     Text("⚡ BP ${state.bp}/${modPack.startBp}", fontWeight = FontWeight.Bold, color = if (state.bp > 5) Color(0xFF38BDF8) else Color(0xFFEF4444))
                     Text("💰 ${formatNum(state.gold)}", fontWeight = FontWeight.Bold, color = Color(0xFFFACC15))
                 }
                 val need = expNeeded(state.lv)
-                LinearProgressIndicator(progress = { (state.exp.toFloat() / need.toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(6.dp))
+                LinearProgressIndicator(progress = { (state.exp.toFloat() / need.toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(5.dp))
                 Text("EXP ${formatNum(state.exp)} / ${formatNum(need)}  |  HP ${formatNum(state.currentHp)} / ${formatNum(maxHp)}", fontSize = 12.sp, color = Color.LightGray)
             }
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            modPack.zones.forEach { z ->
-                val sel = z.id == currentZone?.id
-                Button(
-                    onClick = { state.selectedZoneId = z.id },
-                    colors = ButtonDefaults.buttonColors(containerColor = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant, contentColor = if (sel) Color.Black else Color.White),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) { Text("${z.name} (${z.minLv}~${z.maxLv})", fontSize = 12.sp) }
-            }
+
+        if (currentZone != null) {
+            WorldMap2D(
+                zone = currentZone,
+                zoneIndex = currentZoneIndex,
+                totalZones = modPack.zones.size,
+                heroX = state.heroX,
+                heroY = state.heroY,
+                spawns = state.mapSpawns,
+                chestLooted = currentZone.id in state.lootedZoneIds,
+                isFighting = state.isFighting,
+                onMoveStep = { dx, dy -> moveHero(dx, dy) },
+                onTapTile = { tx, ty -> handleTapTile(tx, ty) }
+            )
         }
+
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF162032))) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("👾 ${state.enemyName}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("👾 ${state.enemyName}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     OutlinedButton(onClick = { state.battleSpeed = when (state.battleSpeed) { 1 -> 2; 2 -> 4; else -> 1 } }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                         Text("배속 x${state.battleSpeed}", fontSize = 12.sp)
                     }
                 }
-                LinearProgressIndicator(progress = { (state.enemyCurHp.toFloat() / max(1L, state.enemyMaxHp).toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(8.dp), color = Color(0xFFEF4444))
-                Text("적 HP: ${formatNum(state.enemyCurHp)} / ${formatNum(state.enemyMaxHp)}", fontSize = 12.sp, color = Color(0xFFFCA5A5))
-                HorizontalDivider(color = Color(0xFF334155))
-                state.battleLogs.take(4).forEach { Text(it, fontSize = 12.sp, color = Color(0xFFE2E8F0)) }
+                LinearProgressIndicator(progress = { (state.enemyCurHp.toFloat() / max(1L, state.enemyMaxHp).toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(7.dp), color = Color(0xFFEF4444))
+                state.battleLogs.take(3).forEach { Text(it, fontSize = 12.sp, color = Color(0xFFE2E8F0)) }
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { val pool = zoneMonsters.filter { !it.isBoss }.ifEmpty { zoneMonsters }; if (pool.isNotEmpty()) startBattle(pool.random()) },
-                enabled = !state.isFighting && state.bp > 0 && state.currentHp > 0 && zoneMonsters.isNotEmpty(),
-                modifier = Modifier.weight(1f)
-            ) { Text("⚔️ 랜덤 전투") }
-            val boss = zoneMonsters.firstOrNull { it.isBoss }
-            Button(
-                onClick = { if (boss != null) startBattle(boss) },
-                enabled = !state.isFighting && state.bp > 0 && state.currentHp > 0 && boss != null,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White),
-                modifier = Modifier.weight(1f)
-            ) { Text("👑 보스 도전") }
-        }
+
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("스탯 (포인트: ${state.statPoints})", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -207,6 +302,7 @@ fun PlayScreen(modPack: ModPack, state: PlayRunState) {
                 StatRow("🍀 LUK", formatNum(totalLuk), state.statPoints >= 1) { val a = minOf(state.statStep, state.statPoints); state.ptLuk += a; state.statPoints -= a }
             }
         }
+
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = { showEquipDialog = true }, modifier = Modifier.weight(1f)) { Text("🎒 장비 (${state.ownedItemIds.size})") }
             FilledTonalButton(
